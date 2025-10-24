@@ -1,0 +1,779 @@
+app.js - 
+// Load environment variables (for email)
+require('dotenv').config();
+
+// Import necessary libraries
+const express = require('express');
+const nunjucks = require('nunjucks');
+const session = require('express-session');
+const flash = require('connect-flash');
+const path = require('path');
+const sqlite3 = require('sqlite3').verbose();
+const bcrypt = require('bcrypt');
+const multer = require('multer');
+const nodemailer = require('nodemailer'); // Keep for password reset
+const crypto = require('crypto');
+const fs = require('fs');
+const { promisify } = require('util');
+
+// --- App Configuration ---
+const app = express();
+const port = 5001;
+const SECRET_KEY = 'taskpilot_secret_key_change_me';
+const DB_FILE = 'taskpilot.db';
+
+// Database Connection (SQLite)
+const db = new sqlite3.Database(DB_FILE, (err) => {
+    if (err) console.error(err.message);
+    else console.log('Connected to the SQLite database.');
+});
+
+db.run = promisify(db.run);
+db.get = promisify(db.get);
+db.all = promisify(db.all);
+
+// --- MODIFIED: createTables ---
+const createTables = async () => {
+    await db.run('PRAGMA foreign_keys = ON;');
+    // UPDATED: Added reset_otp and reset_otp_expires_at columns to users table
+    await db.run(`CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE, email TEXT UNIQUE, password_hash TEXT, is_verified BOOLEAN DEFAULT 0, verification_code TEXT, reset_otp TEXT, reset_otp_expires_at DATETIME, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)`);
+    await db.run(`CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, owner_id INTEGER, name TEXT, description TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE)`);
+    await db.run(`CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT, title TEXT, description TEXT, status TEXT DEFAULT 'To-Do', deadline TEXT, priority TEXT DEFAULT 'Medium', created_at DATETIME DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE)`);
+    
+    // NEW: Add assigned_to_id to tasks table
+    try {
+        await db.run(`ALTER TABLE tasks ADD COLUMN assigned_to_id INTEGER REFERENCES users(id)`);
+    } catch (e) {
+        if (!e.message.includes('duplicate column name')) console.error("Error altering tasks table:", e);
+    }
+
+    await db.run(`CREATE TABLE IF NOT EXISTS files (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT, filename TEXT, filepath TEXT, uploaded_at DATETIME DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE)`);
+    await db.run(`CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT, author_type TEXT, content TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE)`);
+    
+    // NEW: Table for many-to-many relationship between users and projects
+    await db.run(`
+        CREATE TABLE IF NOT EXISTS project_members (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            role TEXT DEFAULT 'Member',
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+            UNIQUE(project_id, user_id)
+        )
+    `);
+
+    console.log('Database tables are ready.');
+};
+createTables();
+
+const nunjucksEnv = nunjucks.configure('templates', { autoescape: true, express: app });
+nunjucksEnv.addFilter('date', (date) => { if (!date) return 'Not Assigned'; try { const d = new Date(date); d.setMinutes(d.getMinutes() + d.getTimezoneOffset()); return d.toISOString().split('T')[0]; } catch (e) { return 'Invalid Date'; } });
+
+app.use(express.urlencoded({ extended: true }));
+app.use(session({ secret: SECRET_KEY, resave: false, saveUninitialized: false, cookie: { maxAge: 1000 * 60 * 60 * 24 } })); // 24 hour session
+app.use(flash());
+app.use((req, res, next) => { res.locals.messages = req.flash(); res.locals.session = req.session; next(); });
+const uploadDir = 'uploads';
+if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir);
+const storage = multer.diskStorage({ destination: (req, file, cb) => cb(null, 'uploads/'), filename: (req, file, cb) => cb(null, `${crypto.randomBytes(8).toString('hex')}_${file.originalname}`) });
+const upload = multer({ storage: storage });
+const isLoggedIn = (req, res, next) => { if (!req.session.userId) { req.flash('danger', 'You must be logged in.'); return res.redirect('/login'); } next(); };
+const processTasks = (tasks) => {
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    return tasks.map(task => {
+        let is_overdue = false; if (task.deadline && task.status !== 'Done') { const deadlineDate = new Date(task.deadline); if (deadlineDate < today) is_overdue = true; }
+        return { ...task, is_overdue };
+    });
+};
+
+// NEW: Middleware to check if a user is a member of a project
+const isProjectMember = async (req, res, next) => {
+    try {
+        const projectId = req.params.id || req.body.project_id || req.params.project_id;
+        const taskId = req.params.id;
+
+        let pId = projectId;
+
+        // If route is /update_task/:id, we need to find the project_id from the task
+        if (!pId && taskId) {
+            const task = await db.get('SELECT project_id FROM tasks WHERE id = ?', [taskId]);
+            if (!task) {
+                req.flash('danger', 'Task not found.');
+                return res.redirect('/dashboard');
+            }
+            pId = task.project_id;
+            req.project_id_from_task = pId; // Pass to next route
+        }
+
+        if (!pId) {
+             req.flash('danger', 'Project ID not found.');
+             return res.redirect('/dashboard');
+        }
+
+        const membership = await db.get('SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?', [pId, req.session.userId]);
+        if (!membership) {
+            req.flash('danger', 'Access Denied: You are not a member of this project.');
+            return res.redirect('/dashboard');
+        }
+        next(); // User is a member, proceed
+    } catch (err) {
+        console.error("Auth Middleware Error:", err);
+        req.flash('danger', 'Server error during authentication.');
+        res.redirect('/dashboard');
+    }
+};
+
+// --- ROUTES ---
+app.get('/', (req, res) => res.render('index.html'));
+app.get('/register', (req, res) => res.render('register.html'));
+
+// Unmodified auth routes
+app.post('/register', async (req, res) => {
+    const { username, email, password, confirm_password } = req.body;
+    if (password !== confirm_password) {
+        req.flash('danger', 'Passwords do not match.');
+        return res.redirect('/register');
+    }
+    try {
+        const existingUser = await db.get('SELECT id FROM users WHERE username = ? OR email = ?', [username, email]);
+        if (existingUser) {
+            req.flash('danger', 'Username or email already exists.');
+            return res.redirect('/register');
+        }
+        const passwordHash = await bcrypt.hash(password, 10);
+        const verificationCode = crypto.randomInt(100000, 999999).toString();
+        await db.run('INSERT INTO users (username, email, password_hash, verification_code) VALUES (?, ?, ?, ?)', [username, email, passwordHash, verificationCode]);
+        try {
+            const transporter = nodemailer.createTransport({ service: 'gmail', auth: { user: process.env.MAIL_USERNAME, pass: process.env.MAIL_PASSWORD }, connectionTimeout: 15000 });
+            await transporter.sendMail({ from: `"TaskPilot" <${process.env.MAIL_USERNAME}>`, to: email, subject: 'Verify Your TaskPilot Account', text: `Your verification code is: ${verificationCode}` });
+            req.session.verify_email = email;
+            req.flash('success', 'Registration successful! Check email for verification code.');
+            res.redirect('/verify_email');
+        } catch (mailError) {
+            console.error("Mail Error:", mailError);
+            req.flash('danger', 'Could not send verification email. Account created, but verification needed later.');
+            req.session.verify_email = email;
+             res.redirect('/verify_email');
+        }
+    } catch (err) {
+        console.error("Registration Error:", err);
+        req.flash('danger', 'Server error during registration.');
+        res.redirect('/register');
+    }
+});
+app.get('/verify_email', (req, res) => { if (!req.session.verify_email) return res.redirect('/register'); res.render('verify_email.html'); });
+app.post('/verify_email', async (req, res) => {
+    const { code } = req.body; const email = req.session.verify_email; if (!email) return res.redirect('/register');
+    const user = await db.get('SELECT * FROM users WHERE email = ?', [email]);
+    if (user && user.verification_code === code) {
+        await db.run('UPDATE users SET is_verified = 1, verification_code = NULL WHERE email = ?', [email]);
+        delete req.session.verify_email;
+        req.flash('success', 'Email verified! Please log in.');
+        res.redirect('/login');
+    } else {
+        req.flash('danger', 'Invalid verification code.');
+        res.redirect('/verify_email');
+    }
+});
+app.get('/login', (req, res) => res.render('login.html'));
+app.post('/login', async (req, res) => {
+    const { username, password } = req.body;
+    const user = await db.get('SELECT * FROM users WHERE username = ?', [username]);
+    if (user && await bcrypt.compare(password, user.password_hash)) {
+        if (!user.is_verified) {
+            req.session.verify_email = user.email;
+            req.flash('danger', 'Account not verified. Check email.');
+            return res.redirect('/verify_email');
+        }
+        req.session.userId = user.id; req.session.username = user.username;
+        res.redirect('/dashboard');
+    } else {
+        req.flash('danger', 'Invalid credentials');
+        res.redirect('/login');
+    }
+});
+app.get('/logout', (req, res) => req.session.destroy(() => res.redirect('/')));
+
+// Unmodified Password Reset Flow
+app.get('/forgot_password', (req, res) => res.render('forgot_password.html'));
+app.post('/forgot_password', async (req, res) => {
+    const { email } = req.body;
+    const user = await db.get('SELECT id, email FROM users WHERE email = ?', [email]);
+    if (user) {
+        try {
+            const otp = crypto.randomInt(100000, 999999).toString();
+            const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes
+            await db.run('UPDATE users SET reset_otp = ?, reset_otp_expires_at = ? WHERE email = ?', [otp, expiresAt.toISOString(), email]);
+            const transporter = nodemailer.createTransport({ service: 'gmail', auth: { user: process.env.MAIL_USERNAME, pass: process.env.MAIL_PASSWORD }, connectionTimeout: 15000 });
+            await transporter.sendMail({ from: `"TaskPilot" <${process.env.MAIL_USERNAME}>`, to: user.email, subject: 'Your TaskPilot Password Reset Code', text: `Your password reset code is: ${otp}\nThis code will expire in 5 minutes.` });
+            req.session.reset_email = email;
+            req.flash('success', 'A 6-digit OTP has been sent to your email.');
+            res.redirect('/verify_otp');
+        } catch (mailError) {
+            console.error("Mail Error:", mailError);
+            req.flash('danger', 'Could not send OTP email.');
+            res.redirect('/forgot_password');
+        }
+    } else {
+        req.flash('success', 'If an account with that email exists, an OTP has been sent.');
+        res.redirect('/forgot_password');
+    }
+});
+app.get('/verify_otp', (req, res) => {
+    if (!req.session.reset_email) return res.redirect('/forgot_password');
+    res.render('verify_otp.html');
+});
+app.post('/verify_otp', async (req, res) => {
+    const { code } = req.body; const email = req.session.reset_email;
+    if (!email) return res.redirect('/forgot_password');
+    const user = await db.get('SELECT reset_otp, reset_otp_expires_at FROM users WHERE email = ?', [email]);
+    if (user && user.reset_otp === code) {
+        const now = new Date(); const expiresAt = new Date(user.reset_otp_expires_at);
+        if (now > expiresAt) {
+            await db.run('UPDATE users SET reset_otp = NULL, reset_otp_expires_at = NULL WHERE email = ?', [email]);
+            req.flash('danger', 'OTP has expired. Please request a new one.');
+            return res.redirect('/forgot_password');
+        }
+        req.session.otp_verified_email = email;
+        delete req.session.reset_email;
+        await db.run('UPDATE users SET reset_otp = NULL, reset_otp_expires_at = NULL WHERE email = ?', [email]);
+        res.redirect('/reset_password');
+    } else {
+        req.flash('danger', 'Invalid OTP. Please try again.');
+        res.redirect('/verify_otp');
+    }
+});
+app.get('/reset_password', (req, res) => {
+    if (!req.session.otp_verified_email) {
+        req.flash('danger', 'Please verify the OTP first.');
+        return res.redirect('/forgot_password');
+    }
+    res.render('reset_password.html');
+});
+app.post('/reset_password', async (req, res) => {
+    const email = req.session.otp_verified_email; const { password } = req.body;
+    if (!email) {
+        req.flash('danger', 'Session expired or invalid. Please start again.');
+        return res.redirect('/forgot_password');
+    }
+    try {
+        const passwordHash = await bcrypt.hash(password, 10);
+        await db.run('UPDATE users SET password_hash = ? WHERE email = ?', [passwordHash, email]);
+        delete req.session.otp_verified_email;
+        req.flash('success', 'Password updated successfully! Please log in.');
+        res.redirect('/login');
+    } catch (err) {
+        console.error("Password Update Error:", err);
+        req.flash('danger', 'Failed to update password.');
+        res.redirect('/reset_password');
+    }
+});
+
+// --- NEW ROUTE: /calendar ---
+app.get('/calendar', isLoggedIn, async (req, res) => {
+    try {
+        // Get all tasks assigned to the current user that have a deadline
+        const tasks = await db.all(
+            `SELECT t.title, t.deadline, p.name as project_name, t.status
+             FROM tasks t 
+             JOIN projects p ON t.project_id = p.id
+             JOIN project_members m ON t.project_id = m.project_id
+             WHERE m.user_id = ? AND t.assigned_to_id = ? AND t.deadline IS NOT NULL`,
+            [req.session.userId, req.session.userId]
+        );
+
+        // Format tasks for the FullCalendar.js library
+        const events = tasks.map(task => ({
+            title: `[${task.project_name}] ${task.title}`,
+            start: task.deadline, // The deadline date
+            allDay: true,
+            // Add color based on status
+            color: task.status === 'Done' ? '#28a745' : (task.status === 'In Progress' ? '#ffc107' : '#dc3545')
+        }));
+        
+        // Render a new 'calendar.html' template
+        res.render('calendar.html', {
+            taskEventsJson: JSON.stringify(events) 
+        });
+    } catch (err) {
+        console.error("Calendar Error:", err);
+        req.flash('danger', 'Could not load calendar.');
+        res.redirect('/dashboard');
+    }
+});
+
+
+// --- MODIFIED: /dashboard ---
+// Now shows projects where user is a MEMBER, not just owner
+app.get('/dashboard', isLoggedIn, async (req, res) => {
+    // Get projects user is a member of
+    const projects = await db.all(
+        'SELECT p.*, m.role FROM projects p JOIN project_members m ON p.id = m.project_id WHERE m.user_id = ? ORDER BY p.created_at DESC', 
+        [req.session.userId]
+    );
+
+    // Get tasks from all projects user is a member of
+    const tasks = await db.all(
+        'SELECT t.status FROM tasks t JOIN project_members m ON t.project_id = m.project_id WHERE m.user_id = ?', 
+        [req.session.userId]
+    );
+    
+    let doneCount = 0, pendingCount = 0;
+    tasks.forEach(task => task.status === 'Done' ? doneCount++ : pendingCount++);
+    res.render('dashboard.html', { projects, doneCount, pendingCount });
+});
+
+// --- MODIFIED: /create_project ---
+// Now adds the creator to project_members as 'Owner'
+app.post('/create_project', isLoggedIn, async (req, res) => {
+    const { name, description, requested_id } = req.body;
+    let projectId = crypto.randomBytes(4).toString('hex');
+    let id_message = '';
+    
+    // Logic for custom ID (unchanged)
+    if (requested_id && /^[a-zA-Z0-9]{8}$/.test(requested_id)) {
+        try {
+            const existingProject = await db.get('SELECT id FROM projects WHERE id = ?', [requested_id]);
+            if (!existingProject) { projectId = requested_id; id_message = `Project created with your requested ID: ${projectId}`; }
+            else { id_message = `Requested Project ID "${requested_id}" is taken. Random ID generated: ${projectId}`; req.flash('warning', id_message); }
+        } catch (err) { console.error(err); id_message = `Error checking ID. Random ID generated: ${projectId}`; req.flash('warning', id_message); }
+    } else if (requested_id) { id_message = `Requested ID invalid. Random ID generated: ${projectId}`; req.flash('warning', 'Requested Project ID was invalid (must be 8 alphanumeric characters). A random ID was generated.'); }
+    else { id_message = `Project created with random ID: ${projectId}`; }
+    
+    try {
+        // 1. Create the project (sets owner_id for reference, but auth will use project_members)
+        await db.run('INSERT INTO projects (id, owner_id, name, description) VALUES (?, ?, ?, ?)', [projectId, req.session.userId, name, description]);
+        
+        // 2. NEW: Add the creator as the 'Owner' in project_members
+        await db.run('INSERT INTO project_members (project_id, user_id, role) VALUES (?, ?, ?)', [projectId, req.session.userId, 'Owner']);
+
+        req.flash('success', id_message);
+    } catch (err) { console.error(err); req.flash('danger', 'Could not create project.'); }
+    res.redirect('/dashboard');
+});
+
+// --- MODIFIED: /delete_project/:id ---
+// Checks if user is an 'Owner' to delete
+app.post('/delete_project/:id', isLoggedIn, async (req, res) => { 
+    const { id } = req.params;
+    const userId = req.session.userId;
+
+    // Check if user is an owner
+    const membership = await db.get('SELECT role FROM project_members WHERE project_id = ? AND user_id = ?', [id, userId]);
+    
+    if (membership && membership.role === 'Owner') {
+        await db.run('DELETE FROM projects WHERE id = ?', [id]);
+        req.flash('success', 'Project deleted.');
+    } else {
+        req.flash('danger', 'Access Denied: Only project owners can delete projects.');
+    }
+    res.redirect('/dashboard'); 
+});
+
+// --- MODIFIED: /project/:id ---
+// Uses isProjectMember middleware, fetches members, joins tasks with usernames
+app.get('/project/:id', isLoggedIn, isProjectMember, async (req, res) => {
+    const { id } = req.params; const { status, priority } = req.query;
+
+    // 1. Get project, members, and tasks
+    const project = await db.get('SELECT * FROM projects WHERE id = ?', [id]);
+    const members = await db.all('SELECT id, username FROM users WHERE id IN (SELECT user_id FROM project_members WHERE project_id = ?)', [id]);
+
+    // 2. Query joins with users table to get 'assigned_username'
+    let tasksQuery = 'SELECT t.*, u.username as assigned_username FROM tasks t LEFT JOIN users u ON t.assigned_to_id = u.id WHERE t.project_id = ?';
+    const queryParams = [id];
+
+    if (status && status !== 'All') { queryParams.push(status); tasksQuery += ' AND t.status = ?'; }
+    if (priority && priority !== 'All') { queryParams.push(priority); tasksQuery += ' AND t.priority = ?'; }
+    tasksQuery += ' ORDER BY t.created_at DESC';
+
+    const [tasks, files, notes] = await Promise.all([
+        db.all(tasksQuery, queryParams),
+        db.all('SELECT * FROM files WHERE project_id = ? ORDER BY uploaded_at DESC', [id]),
+        db.all('SELECT * FROM notes WHERE project_id = ? ORDER BY created_at DESC', [id])
+    ]);
+
+    // 3. Render template, passing 'members'
+    res.render('project.html', { 
+        project, 
+        tasks: processTasks(tasks), 
+        files, 
+        notes, 
+        members, // Pass members to the template
+        filters: { status, priority } 
+    });
+});
+
+// --- NEW ROUTE: /project/:id/add_member ---
+app.post('/project/:id/add_member', isLoggedIn, isProjectMember, async (req, res) => {
+    const { id: projectId } = req.params;
+    const { username } = req.body;
+
+    try {
+        // Find user by username
+        const user = await db.get('SELECT id FROM users WHERE username = ?', [username]);
+        if (!user) {
+            req.flash('danger', `User "${username}" not found.`);
+            return res.redirect(`/project/${projectId}`);
+        }
+
+        // Add user to project_members
+        await db.run('INSERT INTO project_members (project_id, user_id, role) VALUES (?, ?, ?)', [projectId, user.id, 'Member']);
+        req.flash('success', `User "${username}" added to the project.`);
+    } catch (err) {
+        if (err.message.includes('UNIQUE constraint failed')) {
+            req.flash('warning', `User "${username}" is already in this project.`);
+        } else {
+            console.error("Add member error:", err);
+            req.flash('danger', 'Failed to add user.');
+        }
+    }
+    res.redirect(`/project/${projectId}`);
+});
+
+
+// --- MODIFIED: /add_task ---
+// Uses isProjectMember middleware, adds 'assigned_to_id'
+app.post('/add_task', isLoggedIn, isProjectMember, async (req, res) => {
+    const { project_id, title, description, deadline, status, priority, assigned_to_id } = req.body;
+    await db.run(
+        'INSERT INTO tasks (project_id, title, description, status, deadline, priority, assigned_to_id) VALUES (?, ?, ?, ?, ?, ?, ?)', 
+        [project_id, title, description, status, deadline || null, priority, assigned_to_id || null]
+    );
+    res.redirect(`/project/${project_id}`);
+});
+
+// --- MODIFIED: /update_task/:id ---
+// Uses isProjectMember middleware, updates 'assigned_to_id'
+app.post('/update_task/:id', isLoggedIn, isProjectMember, async (req, res) => {
+    const { id } = req.params; 
+    const { title, description, deadline, status, priority, assigned_to_id } = req.body;
+    
+    await db.run(
+        'UPDATE tasks SET title = ?, description = ?, deadline = ?, status = ?, priority = ?, assigned_to_id = ? WHERE id = ?', 
+        [title, description, deadline || null, status, priority, assigned_to_id || null, id]
+    );
+    // req.project_id_from_task is set by the middleware
+    res.redirect(`/project/${req.project_id_from_task}`);
+});
+
+// --- MODIFIED: /delete_task/:id ---
+// Uses isProjectMember middleware for auth
+app.post('/delete_task/:id', isLoggedIn, isProjectMember, async (req, res) => {
+    await db.run('DELETE FROM tasks WHERE id = ?', [req.params.id]);
+    res.redirect(`/project/${req.project_id_from_task}`);
+});
+
+// --- MODIFIED: /upload_file/:id ---
+// Uses isProjectMember middleware for auth
+app.post('/upload_file/:id', isLoggedIn, isProjectMember, upload.array('files', 10), async (req, res) => {
+    const { id } = req.params; if (!req.files || req.files.length === 0) { req.flash('danger', 'No files were selected.'); return res.redirect(`/project/${id}`); }
+    try { await Promise.all(req.files.map(file => { const { originalname, path: filepath } = file; const normalizedFilepath = filepath.replace(/\\/g, "/"); return db.run('INSERT INTO files (project_id, filename, filepath) VALUES (?, ?, ?)', [id, originalname, normalizedFilepath]); })); req.flash('success', `${req.files.length} file(s) uploaded.`); }
+    catch (err) { console.error("File Upload DB Error:", err); req.flash('danger', 'Error saving file records.'); req.files.forEach(file => fs.unlink(file.path, unlinkErr => { if(unlinkErr) console.error("Error deleting uploaded file:", unlinkErr); })); }
+    res.redirect(`/project/${id}`);
+});
+
+// --- MODIFIED: /download/:id ---
+// Now checks if user is a member of the project the file belongs to
+app.get('/download/:id', isLoggedIn, async (req, res) => { 
+    const { id } = req.params;
+    const file = await db.get('SELECT * FROM files WHERE id = ?', [id]);
+    if (!file) return res.status(404).send('File not found.');
+
+    // Auth check
+    const membership = await db.get('SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?', [file.project_id, req.session.userId]);
+    if (!membership) {
+        req.flash('danger', 'Access Denied.');
+        return res.redirect('/dashboard');
+    }
+
+    res.download(file.filepath, file.filename); 
+});
+
+// --- MODIFIED: /add_note/:id ---
+// Uses isProjectMember middleware for auth
+app.post('/add_note/:id', isLoggedIn, isProjectMember, async (req, res) => { 
+    await db.run('INSERT INTO notes (project_id, author_type, content) VALUES (?, ?, ?)', [req.params.id, 'freelancer', req.body.content]); 
+    res.redirect(`/project/${req.params.id}`); 
+});
+
+// Unmodified Client Routes
+app.post('/add_suggestion/:id', async (req, res) => { await db.run('INSERT INTO notes (project_id, author_type, content) VALUES (?, ?, ?)', [req.params.id, 'client', req.body.content]); res.redirect(`/client/${req.params.id}`); });
+app.get('/client', (req, res) => res.render('client_lookup.html'));
+app.post('/client', (req, res) => res.redirect(`/client/${req.body.project_id}`));
+app.get('/client/:id', async (req, res) => {
+    const { id } = req.params; const project = await db.get('SELECT * FROM projects WHERE id = ?', [id]);
+    if (!project) return res.redirect('/client');
+    const [tasks, files, notes] = await Promise.all([ db.all('SELECT * FROM tasks WHERE project_id = ? ORDER BY created_at DESC', [id]), db.all('SELECT * FROM files WHERE project_id = ? ORDER BY uploaded_at DESC', [id]), db.all('SELECT * FROM notes WHERE project_id = ? ORDER BY created_at DESC', [id]) ]);
+    const progress = tasks.length > 0 ? Math.round(tasks.filter(t => t.status === 'Done').length / tasks.length * 100) : 0;
+    res.render('client_view.html', { project, tasks: processTasks(tasks), files, notes, progress });
+});
+
+app.listen(port, () => console.log(`Server running at http://127.0.0.1:${port}`));
+
+
+project.html - 
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ project.name }} - TaskPilot</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+      @keyframes fadeInUp { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: translateY(0); } }
+      body { font-family: 'Inter', sans-serif; background-color: #f8f9fe; opacity: 0; animation: fadeInUp 0.8s ease-out forwards; }
+      .navbar-brand { font-weight: 700; }
+      .card { border: none; border-radius: 1rem; box-shadow: 0 10px 30px rgba(0,0,0,0.07); }
+      .badge.bg-danger-soft { background-color: #f8d7da; color: #842029; }
+      .badge.bg-warning-soft { background-color: #fff3cd; color: #664d03; }
+      .badge.bg-success-soft { background-color: #d1e7dd; color: #0f5132; }
+      .edit-row { display: none; }
+    </style>
+  </head>
+  <body>
+    <nav class="navbar navbar-expand-lg navbar-light bg-white shadow-sm sticky-top py-3">
+      <div class="container">
+        <a class="navbar-brand fs-4" href="/dashboard"><i class="bi bi-check2-square text-primary me-2"></i>TaskPilot</a>
+        <div>
+          <a class="btn btn-outline-secondary btn-sm rounded-pill px-3 me-2" href="/dashboard"><i class="bi bi-arrow-left me-1"></i>Dashboard</a>
+          <a class="btn btn-outline-primary btn-sm rounded-pill px-3 me-2" href="/calendar"><i class="bi bi-calendar me-1"></i>My Calendar</a>
+          <a class="btn btn-outline-danger btn-sm rounded-pill px-3" href="/logout"><i class="bi bi-box-arrow-right me-1"></i>Logout</a>
+        </div>
+      </div>
+    </nav>
+    <div class="container py-5">
+      <div class="d-flex justify-content-between align-items-center mb-4">
+        <div><h2 class="mb-0 fw-bold display-5">{{ project.name }}</h2><p class="lead text-muted">{{ project.description }}</p></div>
+        <div><small class="text-muted">Project ID: </small><code class="fs-5">{{ project.id }}</code></div>
+      </div>
+       {% if messages.success %}<div class="alert alert-success">{{ messages.success[0] }}</div>{% endif %}
+       {% if messages.danger %}<div class="alert alert-danger">{{ messages.danger[0] }}</div>{% endif %}
+       {% if messages.warning %}<div class="alert alert-warning">{{ messages.warning[0] }}</div>{% endif %}
+      <div class="row">
+        <div class="col-lg-4">
+          <div class="card mb-4">
+            <div class="card-body p-4">
+              <h5 class="mb-3 fw-bold">Add Task</h5>
+              <form action="/add_task" method="post">
+                <input type="hidden" name="project_id" value="{{ project.id }}">
+                <div class="mb-2"><input name="title" class="form-control" placeholder="Task title" required></div>
+                <div class="mb-2"><textarea name="description" class="form-control" placeholder="Description" rows="2"></textarea></div>
+                <div class="row gx-2 mb-2">
+                    <div class="col-sm-6"><label class="form-label small">Deadline</label><input name="deadline" class="form-control" type="date"></div>
+                    <div class="col-sm-6"><label class="form-label small">Priority</label><select name="priority" class="form-select"><option value="Low">Low</option><option value="Medium" selected>Medium</option><option value="High">High</option></select></div>
+                </div>
+                <div class="mb-2"><label class="form-label small">Status</label><select name="status" class="form-select"><option>To-Do</option><option>In Progress</option><option>Done</option></select></div>
+                
+                <div class="mb-3">
+                    <label class="form-label small">Assign to</label>
+                    <select name="assigned_to_id" class="form-select">
+                        <option value="">Unassigned</option>
+                        {% for member in members %}
+                        <option value="{{ member.id }}">{{ member.username }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <button class="btn btn-primary rounded-pill w-100">Add Task</button>
+              </form>
+            </div>
+          </div>
+          
+          <div class="card mb-4">
+            <div class="card-body p-4">
+              <h5 class="mb-3 fw-bold">Team Members</h5>
+              <form action="/project/{{ project.id }}/add_member" method="post" class="d-flex mb-3">
+                <input name="username" class="form-control me-2" placeholder="Enter username to add" required>
+                <button class="btn btn-success" type="submit"><i class="bi bi-plus-lg"></i></button>
+              </form>
+              <ul class="list-group list-group-flush">
+                {% for member in members %}
+                <li class="list-group-item px-0"><i class="bi bi-person me-2"></i>{{ member.username }}</li>
+                {% endfor %}
+              </ul>
+            </div>
+          </div>
+          
+          <div class="card mb-4">
+            <div class="card-body p-4">
+              <h5 class="mb-3 fw-bold">Upload File(s)</h5>
+              <form action="/upload_file/{{ project.id }}" method="post" enctype="multipart/form-data">
+                <div class="mb-2"><input type="file" name="files" class="form-control" multiple></div>
+                <button class="btn btn-outline-secondary rounded-pill w-100">Upload</button>
+              </form>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-body p-4">
+              <h5 class="mb-3 fw-bold">Project Notes</h5>
+              <form action="/add_note/{{ project.id }}" method="post" class="mb-3">
+                <div class="mb-2"><textarea name="content" class="form-control" rows="3" placeholder="Add a new note..." required></textarea></div>
+                <button class="btn btn-outline-primary rounded-pill w-100">Add Note</button>
+              </form>
+              <hr>
+              <ul class="list-group list-group-flush" style="max-height: 400px; overflow-y: auto;">
+                {% for note in notes %} <li class="list-group-item px-0"> {% if note.author_type == 'freelancer' %}<span class="badge bg-primary me-2">Note</span> {% else %}<span class="badge bg-success me-2">Client</span> {% endif %} {{ note.content }} <small class="d-block text-muted mt-1">{{ note.created_at | date }}</small> </li> {% else %}<li class="list-group-item px-0 text-muted">No notes or suggestions yet.</li>{% endfor %}
+              </ul>
+            </div>
+          </div>
+        </div>
+        <div class="col-lg-8">
+          <div class="card">
+            <div class="card-body p-4 border-bottom">
+              <form method="GET" action="/project/{{ project.id }}" class="row g-2 align-items-center">
+                <div class="col-auto"><label class="form-label">Filter by:</label></div>
+                <div class="col-auto"><select name="status" class="form-select form-select-sm"><option value="All">All Statuses</option><option value="To-Do">To-Do</option><option value="In Progress">In Progress</option><option value="Done">Done</option></select></div>
+                 <div class="col-auto"><select name="priority" class="form-select form-select-sm"><option value="All">All Priorities</option><option value="Low">Low</option><option value="Medium">Medium</option><option value="High">High</option></select></div>
+                <div class="col-auto"><button type="submit" class="btn btn-primary btn-sm">Filter</button><a href="/project/{{ project.id }}" class="btn btn-light btn-sm ms-2">Clear</a></div>
+              </form>
+            </div>
+            <div class="table-responsive">
+              <table class="table table-hover mb-0">
+                <thead><tr><th>Task</th><th>Assigned To</th><th>Status</th><th>Priority</th><th>Deadline</th><th>Actions</th></tr></thead>
+                <tbody>
+                {% for t in tasks %}
+                  <tr id="view-row-{{ t.id }}" class="{% if t.is_overdue %}table-danger{% endif %}">
+                    <td>{{ t.title }}<p class="small text-muted mb-0">{{ t.description }}</p></td>
+                    <td>{{ t.assigned_username or 'Unassigned' }}</td>
+                    <td>{{ t.status }}</td>
+                    <td> {% if t.priority == 'High' %}<span class="badge bg-danger-soft">High</span> {% elif t.priority == 'Medium' %}<span class="badge bg-warning-soft">Medium</span> {% else %}<span class="badge bg-success-soft">Low</span> {% endif %} </td>
+                    <td>{{ t.deadline | date }}</td>
+                    <td> <form action="/delete_task/{{ t.id }}" method="post" style="display:inline"><button class="btn btn-sm btn-outline-danger" onclick="return confirm('Delete task?')" title="Delete"><i class="bi bi-trash"></i></button></form> <button class="btn btn-sm btn-outline-primary" onclick="toggleEditMode({{ t.id }})" title="Edit"><i class="bi bi-pencil"></i></button> </td>
+                  </tr>
+                  <tr id="edit-row-{{ t.id }}" class="edit-row">
+                    <td colspan="6">
+                      <form action="/update_task/{{ t.id }}" method="post" class="p-3 bg-light rounded">
+                        <div class="mb-2"><input type="text" name="title" class="form-control" value="{{ t.title }}"></div>
+                         <div class="mb-2"><input type="text" name="description" class="form-control form-control-sm" value="{{ t.description }}"></div>
+                        <div class="row gx-2">
+                            <div class="col"><select name="status" class="form-select"><option {% if t.status == 'To-Do' %}selected{% endif %}>To-Do</option><option {% if t.status == 'In Progress' %}selected{% endif %}>In Progress</option><option {% if t.status == 'Done' %}selected{% endif %}>Done</option></select></div>
+                            <div class="col"><select name="priority" class="form-select"><option {% if t.priority == 'Low' %}selected{% endif %}>Low</option><option {% if t.priority == 'Medium' %}selected{% endif %}>Medium</option><option {% if t.priority == 'High' %}selected{% endif %}>High</option></select></div>
+                             <div class="col"><input type="date" name="deadline" class="form-control" value="{{ t.deadline | date if t.deadline != 'Not Assigned' }}"></div>
+                        </div>
+                        <div class="mt-2">
+                            <label class="form-label small">Assign to</label>
+                            <select name="assigned_to_id" class="form-select form-select-sm">
+                                <option value="">Unassigned</option>
+                                {% for member in members %}
+                                <option value="{{ member.id }}" {% if member.id == t.assigned_to_id %}selected{% endif %}>{{ member.username }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div class="mt-2"><button type="submit" class="btn btn-sm btn-success">Save</button><button type="button" class="btn btn-sm btn-secondary" onclick="toggleEditMode({{ t.id }})">Cancel</button></div>
+                      </form>
+                    </td>
+                  </tr>
+                {% else %} <tr><td colspan="6" class="text-muted text-center py-4">No tasks yet.</td></tr> {% endfor %}
+                </tbody>
+              </table>
+            </div>
+            <div class="card-footer bg-white">
+                <h5 class="mb-3 fw-bold">Project Files</h5>
+                <ul class="list-group list-group-flush">
+                    {% for f in files %} <li class="list-group-item d-flex justify-content-between align-items-center px-0">{{ f.filename }} <a href="/download/{{ f.id }}" class="btn btn-sm btn-outline-success"><i class="bi bi-download me-1"></i>Download</a></li> {% else %} <li class="list-group-item px-0 text-muted">No files uploaded.</li> {% endfor %}
+                </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script>
+        function toggleEditMode(taskId) { const viewRow = document.getElementById('view-row-' + taskId); const editRow = document.getElementById('edit-row-' + taskId); if (viewRow.style.display === 'none') { viewRow.style.display = 'table-row'; editRow.style.display = 'none'; } else { viewRow.style.display = 'none'; editRow.style.display = 'table-row'; } }
+    </script>
+  </body>
+</html>
+
+
+calendar.html - 
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-t">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>My Calendar - TaskPilot</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    
+    <link href='https://cdn.jsdelivr.net/npm/fullcalendar@6.1.15/main.min.css' rel='stylesheet' />
+    <style>
+      body { font-family: 'Inter', sans-serif; background-color: #f8f9fe; }
+      .navbar-brand { font-weight: 700; }
+      .card { border: none; border-radius: 1rem; box-shadow: 0 10px 30px rgba(0,0,0,0.07); }
+      
+      /* FullCalendar color overrides */
+      :root {
+        --fc-event-bg-color: #0d6efd;
+        --fc-event-border-color: #0d6efd;
+        --fc-event-text-color: #fff;
+        --fc-event-bg-color-done: #198754;
+        --fc-event-border-color-done: #198754;
+        --fc-event-bg-color-progress: #ffc107;
+        --fc-event-border-color-progress: #ffc107;
+        --fc-event-text-color-progress: #000;
+        --fc-event-bg-color-todo: #dc3545;
+        --fc-event-border-color-todo: #dc3545;
+      }
+      .fc-event[style*="background-color: #28a745"] {
+        background-color: var(--fc-event-bg-color-done) !important;
+        border-color: var(--fc-event-border-color-done) !important;
+      }
+      .fc-event[style*="background-color: #ffc107"] {
+        background-color: var(--fc-event-bg-color-progress) !important;
+        border-color: var(--fc-event-border-color-progress) !important;
+        color: var(--fc-event-text-color-progress) !important;
+      }
+      .fc-event[style*="background-color: #dc3545"] {
+        background-color: var(--fc-event-bg-color-todo) !important;
+        border-color: var(--fc-event-border-color-todo) !important;
+      }
+    </style>
+  </head>
+  <body>
+    <nav class="navbar navbar-expand-lg navbar-light bg-white shadow-sm sticky-top py-3">
+      <div class="container">
+        <a class="navbar-brand fs-4" href="/dashboard"><i class="bi bi-check2-square text-primary me-2"></i>TaskPilot</a>
+        <div class="d-flex align-items-center">
+          <a class="btn btn-outline-secondary btn-sm rounded-pill px-3 me-2" href="/dashboard"><i class="bi bi-arrow-left me-1"></i>Dashboard</a>
+          <span class="navbar-text me-3">Hello, <strong>{{ session.username }}</strong></span>
+          <a class="btn btn-outline-danger btn-sm rounded-pill px-3" href="/logout"><i class="bi bi-box-arrow-right me-1"></i>Logout</a>
+        </div>
+      </div>
+    </nav>
+    
+    <div class="container py-5">
+      <h2 class="fw-bold mb-4">My Task Calendar</h2>
+      <p class="lead text-muted mb-4">This calendar shows all tasks assigned to you that have a deadline.</p>
+      <div class="card">
+        <div class="card-body p-4">
+            <div id='calendar'></div>
+        </div>
+      </div>
+    </div>
+    
+    <script src='https://cdn.jsdelivr.net/npm/fullcalendar@6.1.15/main.min.js'></script>
+    
+    <script>
+      document.addEventListener('DOMContentLoaded', function() {
+        var calendarEl = document.getElementById('calendar');
+        var calendar = new FullCalendar.Calendar(calendarEl, {
+          initialView: 'dayGridMonth', // Start in month view
+          headerToolbar: {
+            left: 'prev,next today',
+            center: 'title',
+            right: 'dayGridMonth,timeGridWeek,listWeek'
+          },
+          // 5. Load the events from the JSON string passed by app.js
+          // The 'safe' filter prevents Nunjucks from escaping the JSON quotes
+          events: {{ taskEventsJson | safe }}
+        });
+        calendar.render();
+      });
+    </script>
+  </body>
+</html>
